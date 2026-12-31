@@ -4806,8 +4806,11 @@ static DWORD WINAPI LogonThread(LPVOID threadData)
 //still a sector this ship is on its way to.
 static bool RouteCrossesCluster(IshipIGC* pship, ImodelIGC* pmodelPlan, IclusterIGC* pclusterMarked)
 {
-    IwarpIGC*    pwarpExit = pship->GetWaypointWarp()->GetDestination();
-    IclusterIGC* pclusterNext = pwarpExit->GetCluster();
+    IwarpIGC*    pwarpWaypoint = pship->GetWaypointWarp();
+    IwarpIGC*    pwarpExit = pwarpWaypoint ? pwarpWaypoint->GetDestination() : NULL;
+    IclusterIGC* pclusterNext = pwarpExit ? pwarpExit->GetCluster() : NULL;
+    if (pclusterNext == NULL)
+        return false;
 
     if (pclusterNext == pclusterMarked)
         return true;
@@ -5493,8 +5496,14 @@ HRESULT FedSrvSiteBase::OnAppMessage(FedMessaging * pthis, CFMConnection & cnxnF
       //stamped on it here, before the message is read or passed on, so that the buoy the
       //server builds, the one echoed to the rest of the side, and the one the following
       //ORDER_CHANGE names are all the same buoy.
-      if (pfsMission->GetIGCMission()->GetBuoy(pfmBuoy->db.buoyID) == NULL)
+      IbuoyIGC* pbuoyExisting = pfsMission->GetIGCMission()->GetBuoy(pfmBuoy->db.buoyID);
+      if ((pbuoyExisting == NULL) ||
+          (pbuoyExisting->GetBuoyType() != pfmBuoy->db.type) ||
+          (pbuoyExisting->GetCluster() == NULL) ||
+          (pbuoyExisting->GetCluster()->GetObjectID() != pfmBuoy->db.clusterID))
+      {
           pfmBuoy->db.buoyID = pfsMission->GetIGCMission()->GenerateNewBuoyID();
+      }
 
       ForwardChatMessage(pfsMission, pfsPlayer, pfm,
                          &(pfmBuoy->cd),
@@ -7580,6 +7589,10 @@ HRESULT FedSrvSiteBase::OnAppMessage(FedMessaging * pthis, CFMConnection & cnxnF
 		const SideID           sid = pside->GetObjectID();
 		const ClusterHighlight highlightOld = pcluster->GetHighlight(sid);
 
+		const bool bDangerChanged = ((pfmHC->highlight == c_chDanger) != (highlightOld == c_chDanger));
+		const bool bReplanDanger = bDangerChanged &&
+			CFSSide::FromIGC(pside)->ShouldReplanDanger(pfmHC->clusterID, g.timeNow);
+
 		//A mark changes the map under ships that are already on their way, and the search
 		//that chose their route only runs when a plan is set or its target moves sector.
 		//So the ships whose route runs through this sector are found here and told to
@@ -7590,14 +7603,14 @@ HRESULT FedSrvSiteBase::OnAppMessage(FedMessaging * pthis, CFMConnection & cnxnF
 		//Replanning early is safe - ReplanRoute only throws the flown leg away, and the
 		//search that replaces it does not run until the next Execute, by which time the
 		//mark is set.
-		if ((pfmHC->highlight == c_chDanger) && (highlightOld != c_chDanger))
+		if (bReplanDanger && (pfmHC->highlight == c_chDanger))
 			ReplanRoutesThrough(pside, pcluster);
 
 		pcluster->SetHighlight(sid, pfmHC->highlight);
 
 		//Clearing a mark opens the sector back up, and the routes that gain by it are the
 		//ones that now want to go through it - which is the search after the mark is gone.
-		if ((highlightOld == c_chDanger) && (pfmHC->highlight != c_chDanger))
+		if (bReplanDanger && (highlightOld == c_chDanger))
 			ReplanRoutesThrough(pside, pcluster);
 
 		//Now that the mark is in place, each drone says what it does to its route: going
@@ -7605,7 +7618,7 @@ HRESULT FedSrvSiteBase::OnAppMessage(FedMessaging * pthis, CFMConnection & cnxnF
 		//because a drone that has not yet committed to an aleph is affected just the same.
 		//Clearing a mark is not announced; it only forgets what was said, so a later mark is
 		//announced again. The next aleph each drone commits to re-checks its route anyway.
-		if ((pfmHC->highlight == c_chDanger) != (highlightOld == c_chDanger))
+		if (bReplanDanger)
 		{
 			bool bMarked = (pfmHC->highlight == c_chDanger);
 
@@ -13595,9 +13608,9 @@ static void SendRipcordActivated(IshipIGC*      pship,
 //Tell everyone who was told about the rip that it is over, either way it ended. The side
 //group is the one that matters: it reaches the ship's own side wherever they are, which is
 //who draws its route. bLanded keeps the "ripcord aborted" sound for an actual abort.
-static void SendRipcordEnded(IshipIGC* pship, bool bLanded)
+static void SendRipcordEnded(IshipIGC* pship, bool bLanded, IclusterIGC* pclusterOrigin = NULL)
 {
-    IclusterIGC*    pcluster = pship->GetCluster();
+    IclusterIGC*    pcluster = pclusterOrigin ? pclusterOrigin : pship->GetCluster();
     CFSSide*        pfsSide  = CFSSide::FromIGC(pship->GetSide());
 
     for (int i = 0; i < 2; i++)
@@ -13743,6 +13756,10 @@ bool FedSrvSiteBase::UseRipcord(IshipIGC* pship, ImodelIGC* pmodel)
 {
     assert (pmodel);
 
+    //Capture the origin sector before launching/moving the ship, so SendRipcordEnded
+    //notifies the sector that actually saw the rip start rather than the destination.
+    IclusterIGC*    pclusterOrigin = pship->GetCluster();
+
     ObjectType  type = pmodel->GetObjectType();
 
     if (type == OT_station)
@@ -13804,7 +13821,7 @@ bool FedSrvSiteBase::UseRipcord(IshipIGC* pship, ImodelIGC* pmodel)
     //here - the ship update that goes out with the cluster change is built while it is still
     //set, so without this the client would be left holding a teleport the ship has already
     //arrived at, and would draw its route from there for the rest of the game.
-    SendRipcordEnded(pship, true);
+    SendRipcordEnded(pship, true, pclusterOrigin);
 
     return true;
 }
@@ -14045,6 +14062,14 @@ void FedSrvSiteBase::CommandChangedEvent(Command i, IshipIGC * pship, ImodelIGC*
             g.fm.SendMessages(precipBuoy, FM_GUARANTEED, FM_FLUSH);
         }
 
+        bool fCurrentTarget = (i == c_cmdCurrent);
+        CFSSide*    pfsSide = CFSSide::FromIGC(pship->GetSide());
+        CFMRecipient*   precipient = fCurrentTarget
+            ? (CFMRecipient*)(pcluster ? GetGroupSectorFlying(pcluster) : NULL)
+            : (CFMRecipient*)(pfsSide ? pfsSide->GetGroup() : NULL);
+        if (precipient == NULL)
+            return;
+
         BEGIN_PFM_CREATE(g.fm, pfmOC, CS, ORDER_CHANGE)
             END_PFM_CREATE
             pfmOC->command = i;
@@ -14060,12 +14085,6 @@ void FedSrvSiteBase::CommandChangedEvent(Command i, IshipIGC * pship, ImodelIGC*
             pfmOC->objectType = OT_invalid;
             pfmOC->objectID = NA;
         }
-
-        bool fCurrentTarget = (i == c_cmdCurrent);
-        CFSSide*    pfsSide = CFSSide::FromIGC(pship->GetSide());
-        CFMRecipient*   precipient = fCurrentTarget
-            ? (CFMRecipient*)GetGroupSectorFlying(pcluster)
-            : (CFMRecipient*)(pfsSide ? pfsSide->GetGroup() : NULL);
 
         g.fm.SendMessages(precipient,
             fCurrentTarget ? FM_NOT_GUARANTEED : FM_GUARANTEED, FM_FLUSH);
@@ -14087,7 +14106,10 @@ void FedSrvSiteBase::WarpWaypointChangedEvent(IshipIGC* pship, IwarpIGC* pwarp)
     if (pside == NULL)
         return;
 
-    CFMRecipient*   precip = CFSSide::FromIGC(pside)->GetGroup();
+    CFSSide*        pfsSide = CFSSide::FromIGC(pside);
+    CFMRecipient*   precip = pfsSide ? pfsSide->GetGroup() : NULL;
+    if (precip == NULL)
+        return;
 
     BEGIN_PFM_CREATE(g.fm, pfmWW, S, WARP_WAYPOINT)
     END_PFM_CREATE
